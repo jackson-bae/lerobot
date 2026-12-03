@@ -176,6 +176,29 @@ def test_sync_read(data_name, motors, ids_values, bus):
         mock__normalize.assert_called_once_with(ids_values)
 
 
+@pytest.mark.parametrize("fail", [False, True], ids=["successful_read", "failed_read"])
+def test_sync_read_restores_default_timeout(bus, fail):
+    error = ValueError("read failed") if fail else None
+    responses = [(10, 0), (20, 0), (30, 0)]
+    with (
+        patch.object(bus._bus, "set_timeout", create=True) as set_timeout,
+        patch.object(
+            bus._bus, "sync_read_register_with_error", return_value=responses, side_effect=error
+        ) as read,
+    ):
+        if fail:
+            with pytest.raises(ValueError, match="read failed"):
+                bus.sync_read("Present_Position", normalize=False, num_retry=2, timeout_ms=10)
+        else:
+            assert bus.sync_read("Present_Position", normalize=False, num_retry=2, timeout_ms=10) == {
+                "dummy_1": 10,
+                "dummy_2": 20,
+                "dummy_3": 30,
+            }
+        read.assert_called_once_with([1, 2, 3], "present_position", retries=2)
+        assert set_timeout.call_args_list == [call(0.01), call(0.05)]
+
+
 @pytest.mark.parametrize(
     "values, ids_values",
     [

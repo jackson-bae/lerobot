@@ -165,6 +165,7 @@ Usage examples
 """
 
 import logging
+import os
 import threading
 from collections.abc import Callable
 from typing import cast
@@ -228,6 +229,13 @@ logger = logging.getLogger(__name__)
 def rollout(cfg: RolloutConfig):
     """Main entry point for policy deployment."""
     init_logging(console_level=cfg.inference.log_level)
+    if os.environ.get("LEROBOT_PROFILE_TIMING") == "1":
+        sources = {"lerobot.motors.motors_bus", "lerobot.robots.so_follower.so_follower"}
+        for handler in logging.getLogger().handlers:
+            handler.setLevel(logging.DEBUG)
+            handler.addFilter(lambda record: record.levelno >= logging.INFO or record.name in sources)
+        for source in sources:
+            logging.getLogger(source).setLevel(logging.DEBUG)
 
     if cfg.display_data:
         logger.info(

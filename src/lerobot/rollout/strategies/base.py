@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 from lerobot.robots.utils import episode_ended
@@ -55,6 +56,7 @@ class BaseStrategy(RolloutStrategy):
             report=ctx.runtime.cadence_report,
         )
 
+        profile_timing = os.environ.get("LEROBOT_PROFILE_TIMING") == "1"
         start_time = time.perf_counter()
         engine.resume()
         logger.info("Base strategy control loop started")
@@ -67,15 +69,23 @@ class BaseStrategy(RolloutStrategy):
                     logger.info("Duration limit reached (%.0fs)", cfg.duration)
                     break
 
+                if profile_timing:
+                    started = time.perf_counter()
                 with timer.section("observe"):
                     obs = robot.get_observation()
+                if profile_timing:
+                    observed = time.perf_counter()
                 with timer.section("process_obs"):
                     obs_processed = self._process_observation_and_notify(ctx.processors, obs)
 
                 if self._handle_warmup(cfg.use_torch_compile, timer):
                     continue
 
+                if profile_timing:
+                    processed = time.perf_counter()
                 step = send_next_action(obs_processed, obs, ctx, interpolator, timer)
+                if profile_timing:
+                    dispatched = time.perf_counter()
                 with timer.section("telemetry"):
                     self._log_telemetry(obs_processed, step, ctx.runtime)
 
@@ -88,6 +98,15 @@ class BaseStrategy(RolloutStrategy):
                 with timer.section("query"):
                     engine.pump_query(obs_processed)
 
+                if profile_timing:
+                    logger.info(
+                        "Loop timing: observation=%.1fms observation_processing=%.1fms "
+                        "inference/send=%.1fms total=%.1fms",
+                        (observed - started) * 1000,
+                        (processed - observed) * 1000,
+                        (dispatched - processed) * 1000,
+                        (time.perf_counter() - started) * 1000,
+                    )
                 timer.wait()
         finally:
             logger.info("Base strategy control loop ended")

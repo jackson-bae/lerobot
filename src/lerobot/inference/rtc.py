@@ -19,8 +19,10 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import os
 import time
 import traceback
+from contextlib import nullcontext
 from copy import deepcopy
 from threading import Event, Lock, Thread
 from typing import Any
@@ -154,6 +156,10 @@ class RTCInferenceEngine(InferenceEngine):
         self._use_torch_compile = use_torch_compile
         minimum_warmup = 3 if rtc_config.enabled else 1
         self._compile_warmup_inferences = max(minimum_warmup, compile_warmup_inferences)
+        self._profile_timing = os.environ.get("LEROBOT_PROFILE_TIMING") == "1"
+        self._diagnostic_startup_empty = 0
+        self._diagnostic_starved = 0
+        self._diagnostic_served = 0
         self._rtc_queue_threshold = rtc_queue_threshold
         if not math.isfinite(language_timeout_s) or language_timeout_s <= 0:
             raise ValueError("Language deadline must be finite and positive")
@@ -292,6 +298,15 @@ class RTCInferenceEngine(InferenceEngine):
                 logger.info("RTC inference thread stopped")
             self._rtc_thread = None
 
+        if self._profile_timing:
+            logger.info(
+                "RTC queue summary: actions_served=%d startup_empty_polls=%d "
+                "empty_polls_after_first_action=%d",
+                self._diagnostic_served,
+                self._diagnostic_startup_empty,
+                self._diagnostic_starved,
+            )
+
     def pause(self) -> None:
         """Pause the RTC background thread."""
         logger.info("Pausing RTC inference thread")
@@ -371,6 +386,13 @@ class RTCInferenceEngine(InferenceEngine):
         The first action served after a chunk is accepted carries that chunk's prediction.
         """
         queued = self._runtime.pop()
+        if self._profile_timing:
+            if queued is not None:
+                self._diagnostic_served += 1
+            elif self._diagnostic_served:
+                self._diagnostic_starved += 1
+            else:
+                self._diagnostic_startup_empty += 1
         if self._runtime.starvation_deadline is not None and self._runtime.held:
             self._request_hold("Action starvation", self._runtime.starvation_grace)
         if queued is None:
@@ -599,6 +621,8 @@ class RTCInferenceEngine(InferenceEngine):
                     delay = 0 if inference_count == 1 else 1
                     if self._runtime.mode is ExecutionMode.RTC_TRAINED and delay:
                         delay = min(self._policy_spec.training_max_delay, self._rtc_config.execution_horizon)
+                if self._profile_timing:
+                    pipeline_start = time.perf_counter()
                 batch = prepare_observation_for_inference(
                     {key: value.copy() for key, value in observation.features.items()},
                     policy_device,
@@ -626,6 +650,8 @@ class RTCInferenceEngine(InferenceEngine):
                     )
                     original, processed = prediction.model_actions, prediction.canonical_actions
                     self._model_action_dim = original.shape[1]
+                if self._profile_timing:
+                    pipeline_ms = (time.perf_counter() - pipeline_start) * 1000
                 if inference_count < warmup_required:
                     # Warmup cannot leave motion or processor state for rollout.
                     with self._runtime.lock:
@@ -652,7 +678,26 @@ class RTCInferenceEngine(InferenceEngine):
                     prediction=prediction.prediction,
                 )
                 with self._task_lock:
-                    accepted = self._runtime.accept(request, chunk, task_version=self._task_version)
+                    with self._runtime.lock if self._profile_timing else nullcontext():
+                        if self._profile_timing:
+                            queue_before = self.action_queue.qsize()
+                        accepted = self._runtime.accept(request, chunk, task_version=self._task_version)
+                        if self._profile_timing:
+                            trimmed = self._runtime.last_accept.get("trimmed_actions")
+                            queue_after = self.action_queue.qsize()
+                if self._profile_timing:
+                    logger.info(
+                        "RTC prediction: host_pipeline_ms=%.1f guidance_delay_steps=%d "
+                        "trimmed_actions=%s generated=%d accepted=%s "
+                        "queue_before_merge_snapshot=%d queue_after_merge_snapshot=%d",
+                        pipeline_ms,
+                        delay,
+                        trimmed,
+                        len(processed),
+                        accepted,
+                        queue_before,
+                        queue_after,
+                    )
                 if accepted:
                     consecutive_discards = 0
                 elif request.generation != self._runtime.generation:

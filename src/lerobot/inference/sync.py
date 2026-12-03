@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from contextlib import nullcontext
 from copy import copy
@@ -108,6 +109,16 @@ class SyncInferenceEngine(InferenceEngine):
             else nullcontext()
         )
         task, task_changed = self._take_task()
+        profile_timing = os.environ.get("LEROBOT_PROFILE_TIMING") == "1"
+
+        def timestamp():
+            if not profile_timing:
+                return 0.0
+            if self._device.type == "cuda":
+                torch.cuda.synchronize(self._device)
+            elif self._device.type == "mps":
+                torch.mps.synchronize()
+            return time.perf_counter()
         with torch.inference_mode(), autocast_ctx:
             if task_changed:
                 # Chunking policies queue actions computed under the previous instruction,
@@ -118,12 +129,22 @@ class SyncInferenceEngine(InferenceEngine):
                 self._postprocessor.reset()
             measure = self.latency.interval_s > 0 and self._policy.count_queued_actions() == 0
             started = time.monotonic() if measure else 0.0
+            preprocess_started = timestamp()
             observation = prepare_observation_for_inference(observation, self._device, task, self._robot_type)
             observation = self._preprocessor(observation)
+            prepared = timestamp()
             transition = policy_output_to_transition(self._policy.select_action(observation))
+            predicted = timestamp()
             # Only the action goes through the postprocessor; the prediction travels beside it.
             action = self._postprocessor(transition_to_policy_action(transition))
         action_tensor = action.squeeze(0).cpu()
+        if profile_timing:
+            logger.info(
+                "Sync timing: preprocess=%.1fms select_action=%.1fms postprocess/cpu=%.1fms",
+                (prepared - preprocess_started) * 1000,
+                (predicted - prepared) * 1000,
+                (timestamp() - predicted) * 1000,
+            )
         if measure:
             completed = time.monotonic()
             self.latency.record(completed - started, completed)

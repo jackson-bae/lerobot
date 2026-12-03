@@ -52,6 +52,9 @@ class SOFollowerConfig:
     # failure, so the steady-state read cost is unchanged.
     num_read_retries: int = 2
 
+    # Serial timeout for position reads, in milliseconds. None uses the bus default.
+    position_read_timeout_ms: float | None = None
+
 
 @RobotConfig.register_subclass("so101_follower")
 @RobotConfig.register_subclass("so100_follower")

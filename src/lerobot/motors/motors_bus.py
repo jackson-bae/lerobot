@@ -1198,6 +1198,7 @@ class SerialMotorsBus(MotorsBusBase):
         *,
         normalize: bool = True,
         num_retry: int = 0,
+        timeout_ms: float | None = None,
     ) -> dict[str, Value]:
         """Read a register of several motors.
 
@@ -1216,6 +1217,8 @@ class SerialMotorsBus(MotorsBusBase):
                 Additional attempts after a communication failure. A retry sends every group
                 again, those that had succeeded included; an unknown motor or register is never
                 retried.
+            timeout_ms (`float`, *optional*):
+                Serial read timeout for this transaction, including retries, in milliseconds.
 
         Returns:
             `dict[str, int | float]`: The value of each motor, by name.
@@ -1229,14 +1232,20 @@ class SerialMotorsBus(MotorsBusBase):
         names = self._get_motors_list(motors)
         ids = [self._get_motor_id(motor) for motor in names]
 
+        bus = self._connected_bus
+        if timeout_ms is not None:
+            if not 0 < timeout_ms < float("inf"):
+                raise ValueError("Read timeout must be finite and positive")
+            bus.set_timeout(timeout_ms / 1000)
         try:
-            read = self._connected_bus.sync_read_register_with_error(
-                ids, data_name.lower(), retries=num_retry
-            )
+            read = bus.sync_read_register_with_error(ids, data_name.lower(), retries=num_retry)
         except _TRANSPORT_ERRORS as e:
             raise ConnectionError(
                 f"Failed to sync read '{data_name}' from motor IDs {ids} after {num_retry + 1} tries. {e}"
             ) from e
+        finally:
+            if timeout_ms is not None:
+                bus.set_timeout(self.default_timeout / 1000)
         if errors := [
             f"motor ID {id_} refused it with error status 0x{status:02x}"
             for id_, (_, status) in zip(ids, read, strict=True)

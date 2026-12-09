@@ -52,7 +52,9 @@ policy = SmolVLAPolicy.from_pretrained("lerobot/smolvla_base")
 
 """
 
+import logging
 import math
+import os
 from collections import deque
 from typing import Any, Unpack
 
@@ -602,7 +604,14 @@ class VLAFlowMatching(nn.Module):
         return sample_time_beta(bsize, device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state: torch.Tensor = None,
+        *,
+        image_timings: list[tuple[torch.cuda.Event, torch.cuda.Event]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for SmolVLM transformer processing.
@@ -629,7 +638,14 @@ class VLAFlowMatching(nn.Module):
                 embs.append(image_start_token)
                 pad_masks.append(image_start_mask)
 
+            if image_timings is not None:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
             img_emb = self.vlm_with_expert.embed_image(img)
+            if image_timings is not None:
+                end.record()
+                image_timings.append((start, end))
             img_emb = img_emb
 
             # Normalize image embeddings
@@ -793,12 +809,23 @@ class VLAFlowMatching(nn.Module):
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
+        image_timings = None
+        if device.type == "cuda" and os.environ.get("LEROBOT_PROFILE_TIMING") == "1":
+            image_timings = []
+            prefix_start = torch.cuda.Event(enable_timing=True)
+            backbone_start = torch.cuda.Event(enable_timing=True)
+            denoise_start = torch.cuda.Event(enable_timing=True)
+            denoise_end = torch.cuda.Event(enable_timing=True)
+            prefix_start.record()
+
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
+            images, img_masks, lang_tokens, lang_masks, state=state, image_timings=image_timings
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         # Compute image and language key value cache
+        if image_timings is not None:
+            backbone_start.record()
         _, past_key_values = self.vlm_with_expert.forward(
             attention_mask=prefix_att_2d_masks,
             position_ids=prefix_position_ids,
@@ -808,7 +835,9 @@ class VLAFlowMatching(nn.Module):
         )
         num_steps = self.config.num_steps
 
-        return euler_integrate(
+        if image_timings is not None:
+            denoise_start.record()
+        actions = euler_integrate(
             lambda input_x_t, current_timestep: self.denoise_step(
                 x_t=input_x_t,
                 prefix_pad_masks=prefix_pad_masks,
@@ -823,6 +852,20 @@ class VLAFlowMatching(nn.Module):
             prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
             execution_horizon=kwargs.get("execution_horizon"),
         )
+        if image_timings is not None:
+            denoise_end.record()
+            # Wait once for the chunk so timestamps don't serialize its stages.
+            denoise_end.synchronize()
+            logging.getLogger(__name__).info(
+                "SmolVLA timing: image_encodes_ms=[%s] prefix_ms=%.1f backbone_ms=%.1f "
+                "denoise_ms=%.1f denoise_steps=%d",
+                ", ".join(f"{start.elapsed_time(end):.1f}" for start, end in image_timings),
+                prefix_start.elapsed_time(backbone_start),
+                backbone_start.elapsed_time(denoise_start),
+                denoise_start.elapsed_time(denoise_end),
+                num_steps,
+            )
+        return actions
 
     def denoise_step(
         self,
